@@ -2104,6 +2104,30 @@ pub(crate) async fn fetch_range<C: Connector>(
         return stream_chunked(s, conn, lo, bound, &head[body_start..], sink, tx, t0, pace).await;
     }
 
+    // ------------------------------------------------------------------
+    // The number of body bytes this response actually carries.
+    //
+    // NOT the same as `hi - lo`. RFC 9110 §14.4 lets a server answer a range
+    // request with a SMALLER range as long as `Content-Range` and
+    // `Content-Length` consistently describe that smaller range, and such a
+    // response is COMPLETE: the server owes nothing further, so it neither
+    // sends more nor closes the socket. A loop bounded by the requested end
+    // therefore has no exit condition for it — it parks until the transport
+    // timeout, the range is reclaimed, the same span is asked for again, and
+    // the server answers short again, costing one full timeout per server-side
+    // chunk. CDNs with fixed part sizes and object stores do this routinely.
+    //
+    // So the request boundary (`hi`) and the response boundary (`body_hi`) are
+    // separate values, and only the latter bounds the read loop.
+    let body_len: Option<u64> =
+        header_value(&head_str, "content-length").and_then(|v| v.trim().parse::<u64>().ok());
+    let body_hi = match body_len {
+        // A 200 to a range request means the body is the whole object, so the
+        // declared length is the object's, not the span that was asked for.
+        Some(n) if status == 206 => lo.saturating_add(n).min(hi),
+        _ => hi,
+    };
+
     let mut off = lo;
     let mut last = Instant::now();
     let first_body = &head[body_start..];
@@ -2146,7 +2170,7 @@ pub(crate) async fn fetch_range<C: Connector>(
     // instead of its own response headers — 64 KiB of body, no header block, and
     // a "header too large" failure on a perfectly healthy endpoint. Repairs
     // cluster in the endgame, so this fired hardest exactly where users saw it.
-    let mut cur_hi = hi;
+    let mut cur_hi = body_hi;
     let mut deferred: Option<io::Error> = None;
     while off < cur_hi {
         if let Some(e) = deferred.take() {
@@ -2163,7 +2187,11 @@ pub(crate) async fn fetch_range<C: Connector>(
         // before crediting, and clamp: bytes past the new bound belong to whichever
         // connection was given them, so writing them here would double-count
         // coverage and reintroduce the duplicate-span cost this exists to remove.
-        cur_hi = bound.get();
+        //
+        // `body_hi` is the floor: a repair's shrink still applies, but the response
+        // never delivered more than it declared, so the loop must not hold out for
+        // bytes the server has already said there are none of.
+        cur_hi = bound.get().min(body_hi);
         let n = n.min(cur_hi.saturating_sub(off) as usize);
         if n == 0 {
             break;
@@ -2188,11 +2216,24 @@ pub(crate) async fn fetch_range<C: Connector>(
     }
     let hi_final = bound.get();
     let shrunk = hi_final < hi;
+    // The response is fully framed by the bytes it declared, whatever it failed
+    // to deliver of the range that was requested. A short 206 has sent every
+    // byte its `Content-Length` promised, so the socket carries nothing stale
+    // and is safe to reuse; testing `off >= hi` instead made every such chunk
+    // pay a fresh handshake forever.
+    let framed_to_declared_end = off >= body_hi;
     let server_will_close = header_value(&head_str, "connection")
         .map(|v| v.to_ascii_lowercase().contains("close"))
         .unwrap_or(false);
     if let Some(p) = pool.as_ref() {
-        if may_pool(status, over_read, server_will_close, shrunk, off, hi_final) {
+        if may_pool(
+            status,
+            over_read,
+            server_will_close,
+            shrunk || !framed_to_declared_end,
+            off.min(body_hi),
+            hi_final.min(body_hi),
+        ) {
             p.put(&t, s);
         }
     }
@@ -2201,16 +2242,27 @@ pub(crate) async fn fetch_range<C: Connector>(
     // stopped because the remainder was handed to another connection. The
     // peer closing early IS a truncation, and `UnexpectedEof` is retryable:
     // returning Ok here once let a short read pass as a delivered range.
+    //
+    // A response that delivered only what it declared, while the range asked
+    // for more, is neither: the server has stated it is done. The remainder is
+    // a genuine shortfall and must go back to the scheduler, but the two causes
+    // read very differently in a log, so they are reported apart.
     let hi = hi_final;
     if off < hi {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
+        let why = if off >= body_hi {
+            format!(
+                "server returned {} of the {} bytes requested (Content-Range at {lo})",
+                body_hi.saturating_sub(lo),
+                hi.saturating_sub(lo)
+            )
+        } else {
             format!(
                 "connection closed after {} of {} bytes of the requested range",
                 off - lo,
                 hi - lo
-            ),
-        ));
+            )
+        };
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, why));
     }
     Ok(())
 }
@@ -3683,6 +3735,66 @@ mod tests {
             "the bytes read before the reset are still credited"
         );
         assert_eq!(&std::fs::read(&path).unwrap()[..8], b"abcdefgh");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// RFC 9110 §14.4 lets a server answer `Range: bytes=a-b` with a SMALLER
+    /// range, as long as `Content-Range` and `Content-Length` consistently
+    /// describe it. Such a response is COMPLETE — the server owes nothing
+    /// further and therefore neither sends more nor closes the socket.
+    ///
+    /// A read loop bounded by the range that was *requested* can only exit on
+    /// `off >= cur_hi` or EOF, and a short-but-complete `206` supplies neither.
+    /// It parks until the transport timeout, the range is reclaimed, the same
+    /// span is asked for again, and the server answers short again: one full
+    /// timeout per server-side chunk. CDNs with fixed part sizes, object stores
+    /// and any front end with a fixed read block all behave this way, so this is
+    /// an ordinary origin and not a broken one.
+    ///
+    /// The undelivered remainder must go back to the scheduler as a retryable
+    /// shortfall instead.
+    #[tokio::test]
+    async fn fetch_range_ends_a_short_206_at_its_content_length_instead_of_parking() {
+        // Asked for 0-255, served a legal 64-byte prefix. The socket stays open.
+        let head = b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-63/256\r\nContent-Length: 64\r\n\r\n";
+        let stream = script(vec![
+            Ok(Some(head.to_vec())),
+            Ok(Some(vec![0x5Au8; 64])),
+            Ok(None),
+        ]);
+        let path = std::env::temp_dir().join(format!("hydra_short206_{}.bin", std::process::id()));
+        let path_s = path.to_string_lossy().to_string();
+        let sink = Arc::new(SparseSink::create(&path_s, 256).unwrap());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let fut = fetch_range(
+            Arc::new(Scripted(std::sync::Mutex::new(Some(stream)))),
+            0,
+            Target::direct("127.0.0.1", 1, "/obj"),
+            0,
+            crate::Watermark::fixed(256),
+            sink,
+            tx,
+            Instant::now(),
+            Pace::unlimited(),
+            None,
+        );
+        // Without the fix the read parks forever awaiting bytes the server has
+        // already said it will not send, so this bound is the assertion.
+        let err = tokio::time::timeout(std::time::Duration::from_secs(2), fut)
+            .await
+            .expect("a complete short 206 must not park until the transport timeout")
+            .expect_err("the undelivered remainder must be reported as a retryable shortfall");
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::UnexpectedEof,
+            "a shortfall must be retryable, not a hard protocol error"
+        );
+        assert!(
+            err.to_string().contains("64") && err.to_string().contains("256"),
+            "the error should say how much of the requested range arrived, got: {err}"
+        );
+        // The 64 bytes the server did send are real and still land at their offset.
+        assert_eq!(std::fs::read(&path).unwrap()[..64], [0x5Au8; 64]);
         let _ = std::fs::remove_file(&path);
     }
 
