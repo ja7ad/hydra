@@ -2037,6 +2037,27 @@ pub(crate) async fn fetch_range<C: Connector>(
                     format!("206 Content-Range starts at {first}, requested {lo}"),
                 ));
             }
+            // The span the server CLAIMS to be sending must be the span its body
+            // is framed as. Checking only the start leaves a whole entity written
+            // at `lo`, which produces a file of exactly the right length whose
+            // content is wrong — the one corruption no length check catches.
+            if let (Some(span), Some(n)) = (
+                content_range.as_deref().and_then(parse_content_range_span),
+                header_value(&head_str, "content-length")
+                    .and_then(|v| v.trim().parse::<u64>().ok()),
+            ) {
+                let declared = span.1.saturating_sub(span.0).saturating_add(1);
+                if n != declared {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "206 Content-Length {n} disagrees with its Content-Range \
+                             ({declared} bytes: {}-{})",
+                            span.0, span.1
+                        ),
+                    ));
+                }
+            }
         }
         200 => {
             if lo != 0 {
@@ -2806,6 +2827,22 @@ fn range_header_start(line: &str) -> Option<u64> {
     }
     let spec = line["range:".len()..].trim().strip_prefix("bytes=")?;
     spec.split('-').next()?.trim().parse().ok()
+}
+
+/// The inclusive `(first, last)` of a `Content-Range: bytes <first>-<last>/<len>`.
+///
+/// The start alone is not enough to position a body: RFC 9110 §14.4 says a
+/// `206`'s `Content-Length` is exactly `last - first + 1`, so a response whose
+/// two headers disagree is not describing a range and cannot be trusted with
+/// either number. Returns `None` for the `bytes */<len>` form, which states no
+/// span at all.
+fn parse_content_range_span(v: &str) -> Option<(u64, u64)> {
+    let rest = v.trim().strip_prefix("bytes")?.trim_start();
+    let span = rest.split('/').next()?.trim();
+    let (first, last) = span.split_once('-')?;
+    let first: u64 = first.trim().parse().ok()?;
+    let last: u64 = last.trim().parse().ok()?;
+    (last >= first).then_some((first, last))
 }
 
 /// First byte position of a `Content-Range: bytes <first>-<last>/<len>` header.
@@ -3683,6 +3720,52 @@ mod tests {
             "the bytes read before the reset are still credited"
         );
         assert_eq!(&std::fs::read(&path).unwrap()[..8], b"abcdefgh");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// RFC 9110 §14.4: a `206`'s `Content-Length` is exactly `last - first + 1`.
+    /// When the two headers disagree the response does not describe a range at
+    /// all, and neither number can position the body.
+    ///
+    /// The shape this takes in the field is a proxy that forwards the whole
+    /// entity while keeping the `Content-Range` of the range it was asked for.
+    /// Trusting the start and honouring the whole-object `Content-Length` writes
+    /// the object's first bytes at `lo`: the file comes out at exactly the right
+    /// length with every length check passing, and the content is wrong. That is
+    /// the one failure mode no size check can catch, so it has to be refused.
+    #[tokio::test]
+    async fn fetch_range_refuses_a_206_whose_content_length_contradicts_its_content_range() {
+        // Claims a 16-byte span, declares 16 KiB of body — the whole entity,
+        // which is what a misbehaving proxy produces.
+        let head = b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-15/32\r\nContent-Length: 16384\r\n\r\n";
+        let stream = script(vec![
+            Ok(Some(head.to_vec())),
+            Ok(Some(vec![0xAAu8; 16384])),
+            Ok(None),
+        ]);
+        let path = std::env::temp_dir().join(format!("hydra_cl_vs_cr_{}.bin", std::process::id()));
+        let path_s = path.to_string_lossy().to_string();
+        let sink = Arc::new(SparseSink::create(&path_s, 32).unwrap());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let err = fetch_range(
+            Arc::new(Scripted(std::sync::Mutex::new(Some(stream)))),
+            0,
+            Target::direct("127.0.0.1", 1, "/obj"),
+            0,
+            crate::Watermark::fixed(16),
+            sink,
+            tx,
+            Instant::now(),
+            Pace::unlimited(),
+            None,
+        )
+        .await
+        .expect_err("a 206 whose headers contradict each other must not be written");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("Content-Length"),
+            "the error should name the header that disagreed, got: {err}"
+        );
         let _ = std::fs::remove_file(&path);
     }
 
