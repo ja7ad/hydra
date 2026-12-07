@@ -3373,7 +3373,23 @@ async fn decide_output(job: &Job, s: &mut Prepared) -> Result<Placement, Box<Out
         );
         Sidecar::remove(&out_path);
     } else if job.resume || existing_sidecar.is_some() {
-        if let Some(sc) = Sidecar::load(&out_path) {
+        // A record describes bytes that are IN the file. If the file it describes
+        // is gone — moved, deleted, or never written by this path — the record is
+        // not evidence of anything, and believing it is worse than having none.
+        //
+        // `bytes_present` already prefers the sidecar over the file, and the
+        // output is a sparse file created at its full length before the first
+        // byte arrives, so the spans the record claims are never fetched and read
+        // back as zeros: the run exits 0 with the correct length and content
+        // nobody downloaded. Checked before `can_resume`, which cannot see the
+        // file at all.
+        if !Path::new(&out_path).exists() {
+            p.event(
+                0,
+                "the resume record's file is gone; the record describes nothing and is discarded",
+            );
+            Sidecar::remove(&out_path);
+        } else if let Some(sc) = Sidecar::load(&out_path) {
             match sc.can_resume(size, validator.as_deref()) {
                 Ok(()) => {
                     resumed_from = sc.bytes_done();
@@ -6127,6 +6143,56 @@ mod tests {
         job.output = out;
         job.no_proxy = true;
         job
+    }
+
+    /// A resume record describes bytes that are in the file. When the file it
+    /// describes is gone, the record must not be believed.
+    ///
+    /// `bytes_present` reads the sidecar in preference to the file, so a record
+    /// left beside a deleted output reports the spans as already held and the
+    /// scheduler never fetches them. The output is a sparse file created at full
+    /// length before the first byte arrives, so those spans read back as zeros:
+    /// the run exits 0 with the right length and content that nobody downloaded.
+    ///
+    /// The safe answer is to discard a record whose file no longer exists and
+    /// start over — the same conclusion `can_resume` already reaches for a
+    /// record that cannot be verified.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resume_record_beside_a_missing_output_is_discarded() {
+        let body = patterned(400_003);
+        let (port, _) = spawn_origin(body.clone(), OriginOpts::default()).await;
+        let dir = scratch_dir("stale_sidecar");
+        let out = dir.join("obj.bin");
+
+        // A record that claims the first half is already held, with no file
+        // beside it. This is what an interrupted run leaves behind once the
+        // partial output is moved or deleted.
+        let half = body.len() as u64 / 2;
+        let sc = Sidecar {
+            size: body.len() as u64,
+            // `can_resume` accepts only a validator it can compare, so the record
+            // carries the one the origin will serve — otherwise this case would
+            // pass for the wrong reason, via the validator check.
+            validator: Some("\"origin\"".to_string()),
+            done: vec![(0, half)],
+            url: format!("http://127.0.0.1:{port}/obj.bin"),
+        };
+        sc.save(&out).expect("write the sidecar");
+        assert!(!out.exists(), "the output must be absent for this case");
+
+        let mut job = job_at(port, "/obj.bin", Some(out.clone()));
+        job.resume = true;
+        job.conns = Some(2);
+        let o = run(job).await;
+
+        assert!(o.ok, "{:?}", o.note);
+        // The whole object, not zeros where the stale record claimed bytes.
+        assert_eq!(
+            std::fs::read(&out).unwrap(),
+            *body,
+            "the record's spans were trusted but its file was gone"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
