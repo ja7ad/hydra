@@ -3616,7 +3616,9 @@ mod tests {
     async fn an_unterminated_chunk_size_line_is_refused_instead_of_buffering() {
         use tokio::io::duplex;
         let (mut server, client) = duplex(64 * 1024);
-        tokio::spawn(async move {
+        // Aborted at the end: once the client stops reading, this task parks on a
+        // full duplex buffer, and a test must not leave a parked writer behind.
+        let writer = tokio::spawn(async move {
             use tokio::io::AsyncWriteExt;
             // Hex digits, no CRLF: a size line that never ends.
             for _ in 0..2000 {
@@ -3648,6 +3650,7 @@ mod tests {
         .await
         .expect("framing metadata must not be buffered until the peer gives up");
         let err = r.expect_err("an unterminated chunk size line must be refused");
+        writer.abort();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(
             err.to_string().contains("chunk size line"),
