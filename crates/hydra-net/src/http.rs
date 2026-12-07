@@ -2219,6 +2219,16 @@ pub(crate) async fn fetch_range<C: Connector>(
 /// baseline transport used by the static-split policies: a part is retried in
 /// place on its own connection, which is what "never reassign" means, and it is
 /// why a permanently dead mirror strands that part.
+/// Largest chunk-size line (size digits plus any chunk-extension) accepted.
+///
+/// A chunk extension is free-form per RFC 9112 §7.1.1, but it is metadata, not
+/// content: no real origin sends one anywhere near this long, and the client
+/// buffers the line until its CRLF arrives. Without a ceiling, a peer that sends
+/// hex digits and never terminates the line makes the framing buffer grow with
+/// every read, so a single response can consume memory without limit. Same
+/// reasoning as the bounded header block.
+const MAX_CHUNK_LINE: usize = 8 * 1024;
+
 /// Stream a chunked body to its file offsets, stripping the chunk framing.
 ///
 /// A chunked body is a sequence of `<hex-size>\r\n<size bytes>\r\n`, terminated by a
@@ -2316,8 +2326,31 @@ where
             match &mut state {
                 St::Size => {
                     let Some(nl) = buf.find_crlf() else {
+                        // No CRLF yet: the size line is still arriving. Bound what
+                        // may arrive before giving up on it.
+                        //
+                        // A chunk-size line is a hex number and an optional
+                        // chunk-extension. Nothing legitimate approaches this
+                        // length, and the buffer is grown by every read while the
+                        // CRLF is outstanding — so a peer that never sends one
+                        // made the client accumulate framing metadata without
+                        // limit. Same class as an unbounded header block.
+                        if buf.len() > MAX_CHUNK_LINE {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "chunk size line not terminated within {MAX_CHUNK_LINE} bytes"
+                                ),
+                            ));
+                        }
                         break;
                     };
+                    if nl > MAX_CHUNK_LINE {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("chunk size line of {nl} bytes exceeds {MAX_CHUNK_LINE}"),
+                        ));
+                    }
                     // A chunk-extension may follow a semicolon; the size is before it.
                     // Parsed from bytes rather than through `String::from_utf8_lossy`,
                     // which allocated a String per chunk purely to read a hex number.
@@ -3569,6 +3602,59 @@ mod tests {
             pool.take(&t).is_none(),
             "a preempted connection was offered back for reuse with the rest of \
              its response still arriving on it"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A chunk-size line that never terminates must not be buffered forever.
+    ///
+    /// The line is metadata, but it is buffered until its CRLF arrives, and every
+    /// read grew that buffer. A peer sending hex digits and no CRLF therefore made
+    /// the client accumulate framing metadata without limit — one response able to
+    /// consume arbitrary memory.
+    #[tokio::test]
+    async fn an_unterminated_chunk_size_line_is_refused_instead_of_buffering() {
+        use tokio::io::duplex;
+        let (mut server, client) = duplex(64 * 1024);
+        // Aborted at the end: once the client stops reading, this task parks on a
+        // full duplex buffer, and a test must not leave a parked writer behind.
+        let writer = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            // Hex digits, no CRLF: a size line that never ends.
+            for _ in 0..2000 {
+                if server.write_all(&[b'f'; 4096]).await.is_err() {
+                    return;
+                }
+            }
+            let _ = server.shutdown().await;
+        });
+        let path =
+            std::env::temp_dir().join(format!("hydra_chunk_meta_cap_{}.bin", std::process::id()));
+        let path_s = path.to_string_lossy().to_string();
+        let sink = Arc::new(SparseSink::create(&path_s, 1 << 20).unwrap());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let r = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            stream_chunked(
+                client,
+                0,
+                0,
+                crate::Watermark::fixed(1 << 20),
+                b"",
+                sink,
+                tx,
+                Instant::now(),
+                Pace::unlimited(),
+            ),
+        )
+        .await
+        .expect("framing metadata must not be buffered until the peer gives up");
+        let err = r.expect_err("an unterminated chunk size line must be refused");
+        writer.abort();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("chunk size line"),
+            "the error should name the framing metadata, got: {err}"
         );
         let _ = std::fs::remove_file(&path);
     }
