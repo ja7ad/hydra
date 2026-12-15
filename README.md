@@ -26,6 +26,24 @@
 
 ---
 
+# Project Archived — A Personal Note
+
+It is with genuine regret that I have decided to archive Hydra and discontinue its active development.
+
+Hydra started as a research-driven project. For nearly a year, I focused on exploring new ideas and developing its core engine and networking architecture. It was never originally intended to become another download manager, but I eventually wanted to make its technology accessible through CLI and GUI applications.
+
+Unfortunately, I now have to dedicate my time and focus to a much larger project related to my professional work, making it impossible to continue maintaining Hydra.
+
+The software landscape has also changed considerably, with AI-assisted development making it easier than ever to create new download managers. Although I still believe in the engineering ideas behind Hydra, I can no longer give it the attention it deserves.
+
+I'm genuinely sorry that I couldn't take this project further. I had bigger plans for Hydra and hoped to see its core engine used by more people and projects.
+
+Thank you to everyone who supported, tested, or showed interest in Hydra. I hope the work and ideas behind it will remain useful to others.
+
+**Thank you for being part of this journey.**
+
+— Javad Rajabzadeh
+
 ## Contents
 
 - [Overview](#overview)
